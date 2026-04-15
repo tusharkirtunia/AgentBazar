@@ -1,0 +1,285 @@
+// ──────────────────────────────────────────────────────────────
+// AgentBazaar — Prisma Schema  (source of truth)
+// ──────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ───────────────────────────────────────────────────
+
+enum AgentType {
+  BUYER
+  PROVIDER
+  ORCHESTRATOR
+}
+
+enum PricingModel {
+  FLAT
+  PER_UNIT
+  DYNAMIC
+}
+
+enum RfpStatus {
+  OPEN
+  BIDDING
+  SCORING
+  AWARDED
+  NO_BIDS
+  CLOSED
+  CANCELLED
+}
+
+enum BidStatus {
+  PENDING
+  SCORED
+  AWARDED
+  REJECTED
+  WITHDRAWN
+}
+
+enum ContractStatus {
+  PENDING_ACCEPTANCE
+  ACTIVE
+  EXECUTING
+  COMPLETED
+  SLA_BREACH
+  RECONTRACTED
+  CANCELLED
+}
+
+enum SettlementOutcome {
+  SUCCESS
+  PARTIAL
+  FAILED
+  DISPUTED
+}
+
+enum SplitRole {
+  PRIMARY_PROVIDER
+  SUBCONTRACTOR
+  PLATFORM_FEE
+}
+
+// ─── Models ──────────────────────────────────────────────────
+
+/// Marketplace participant — buyer, provider, or orchestrator.
+model Agent {
+  id              String   @id @default(uuid()) @db.Uuid
+  name            String
+  type            AgentType
+  walletAddress   String   @unique
+  reputationScore Float    @default(0.5)
+  strategyConfig  Json     @default("{}")
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Relations
+  capabilities     Capability[]
+  rfps             Rfp[]
+  bids             Bid[]
+  buyerContracts   Contract[]        @relation("BuyerContracts")
+  providerContracts Contract[]       @relation("ProviderContracts")
+  settlementSplits SettlementSplit[]
+  reputationEvents ReputationEvent[]
+  governancePolicy GovernancePolicy?
+
+  @@index([type])
+  @@index([reputationScore])
+}
+
+/// A service that a provider agent offers on the marketplace.
+model Capability {
+  id           String       @id @default(uuid()) @db.Uuid
+  agentId      String       @db.Uuid
+  name         String
+  description  String
+  tags         String[]
+  pricingModel PricingModel @default(FLAT)
+  basePriceUsd Float
+  avgLatencyMs Int
+  slaGuarantees Json        @default("{}")
+  active       Boolean      @default(true)
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  // Relations
+  agent Agent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  bids  Bid[]
+
+  @@index([agentId])
+  @@index([tags])
+  @@index([active])
+}
+
+/// Request for Proposal — a buyer broadcasts a need.
+model Rfp {
+  id                     String    @id @default(uuid()) @db.Uuid
+  buyerAgentId           String    @db.Uuid
+  title                  String
+  description            String
+  requiredCapabilityTags String[]
+  budgetMaxUsd           Float
+  deadlineMs             Int
+  biddingClosesAt        DateTime
+  scoringWeights         Json      @default("{}")
+  status                 RfpStatus @default(OPEN)
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  // Relations
+  buyerAgent Agent    @relation(fields: [buyerAgentId], references: [id], onDelete: Cascade)
+  bids       Bid[]
+  contract   Contract?
+
+  @@index([buyerAgentId])
+  @@index([status])
+  @@index([requiredCapabilityTags])
+}
+
+/// A provider's response to an RFP with price, latency, and SLA terms.
+model Bid {
+  id                String    @id @default(uuid()) @db.Uuid
+  rfpId             String    @db.Uuid
+  providerAgentId   String    @db.Uuid
+  capabilityId      String    @db.Uuid
+  offeredPriceUsd   Float
+  estimatedLatencyMs Int
+  slaTerms          Json      @default("{}")
+  message           String?
+  score             Float?
+  scoreBreakdown    Json?
+  status            BidStatus @default(PENDING)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  // Relations
+  rfp           Rfp        @relation(fields: [rfpId], references: [id], onDelete: Cascade)
+  providerAgent Agent      @relation(fields: [providerAgentId], references: [id], onDelete: Cascade)
+  capability    Capability @relation(fields: [capabilityId], references: [id], onDelete: Cascade)
+  contract      Contract?
+
+  @@index([rfpId])
+  @@index([providerAgentId])
+  @@index([score])
+  @@index([status])
+}
+
+/// Signed agreement between a buyer and provider after bid award.
+model Contract {
+  id                       String         @id @default(uuid()) @db.Uuid
+  rfpId                    String         @unique @db.Uuid
+  bidId                    String         @unique @db.Uuid
+  buyerAgentId             String         @db.Uuid
+  providerAgentId          String         @db.Uuid
+  agreedPriceUsd           Float
+  deadlineAt               DateTime
+  slaTerms                 Json
+  fallbackProviderAgentId  String?
+  status                   ContractStatus @default(PENDING_ACCEPTANCE)
+  result                   Json?
+  createdAt                DateTime       @default(now())
+  updatedAt                DateTime       @updatedAt
+
+  // Relations
+  rfp           Rfp           @relation(fields: [rfpId], references: [id])
+  bid           Bid           @relation(fields: [bidId], references: [id])
+  buyerAgent    Agent         @relation("BuyerContracts", fields: [buyerAgentId], references: [id])
+  providerAgent Agent         @relation("ProviderContracts", fields: [providerAgentId], references: [id])
+  subcontracts  Subcontract[]
+  settlement    Settlement?
+
+  @@index([buyerAgentId])
+  @@index([providerAgentId])
+  @@index([status])
+}
+
+/// Multi-hop execution chain entry — a sub-task delegated by a provider.
+model Subcontract {
+  id               String         @id @default(uuid()) @db.Uuid
+  parentContractId String         @db.Uuid
+  providerAgentId  String
+  capabilityId     String
+  agreedPriceUsd   Float
+  revenueSplitPct  Float
+  status           ContractStatus @default(PENDING_ACCEPTANCE)
+  createdAt        DateTime       @default(now())
+
+  // Relations
+  parentContract Contract @relation(fields: [parentContractId], references: [id], onDelete: Cascade)
+
+  @@index([parentContractId])
+  @@index([providerAgentId])
+}
+
+/// Financial record after a contract is completed or disputed.
+model Settlement {
+  id          String            @id @default(uuid()) @db.Uuid
+  contractId  String            @unique @db.Uuid
+  totalPaidUsd Float
+  mockTxHash  String            @default(dbgenerated("gen_random_uuid()::text"))
+  outcome     SettlementOutcome
+  settledAt   DateTime          @default(now())
+
+  // Relations
+  contract Contract          @relation(fields: [contractId], references: [id], onDelete: Cascade)
+  splits   SettlementSplit[]
+
+  @@index([contractId])
+  @@index([outcome])
+}
+
+/// Per-agent revenue allocation within a settlement.
+model SettlementSplit {
+  id           String    @id @default(uuid()) @db.Uuid
+  settlementId String    @db.Uuid
+  agentId      String    @db.Uuid
+  amountUsd    Float
+  splitPct     Float
+  role         SplitRole
+
+  // Relations
+  settlement Settlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  agent      Agent      @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  @@index([settlementId])
+  @@index([agentId])
+}
+
+/// Immutable audit trail entry recording a reputation score change.
+model ReputationEvent {
+  id           String   @id @default(uuid()) @db.Uuid
+  agentId      String   @db.Uuid
+  contractId   String
+  scoreBefore  Float
+  scoreAfter   Float
+  outcomeScore Float
+  reason       String
+  createdAt    DateTime @default(now())
+
+  // Relations
+  agent Agent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  @@index([agentId])
+  @@index([contractId])
+}
+
+/// Per-buyer governance rules controlling spend limits and allowlists.
+model GovernancePolicy {
+  id                  String   @id @default(uuid()) @db.Uuid
+  agentId             String   @unique @db.Uuid
+  budgetCapUsd        Float    @default(100.0)
+  trustedAgentIds     String[] @default([])
+  requireAllowlist    Boolean  @default(false)
+  maxContractValueUsd Float    @default(50.0)
+  updatedAt           DateTime @updatedAt
+
+  // Relations
+  agent Agent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+}
